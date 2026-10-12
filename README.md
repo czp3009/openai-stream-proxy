@@ -20,7 +20,7 @@ protocol to the Anthropic protocol.
 
 Choose one of these ways to run the CLI:
 
-- Run with `npx`: `npx @czp3009/openai-stream-proxy`
+- Run with `npx`: `npx @czp3009/openai-stream-proxy@latest`
 - Download executables from the [releases page](https://github.com/czp3009/openai-stream-proxy/releases)
 - [Build from source](#build)
 
