@@ -101,6 +101,7 @@ class ServerDisconnectTest {
 
     private suspend fun withCliProxyToRawUpstream(
         upstreamHandler: suspend CoroutineScope.(Socket, RawUpstreamSignals) -> Unit,
+        forceSseContentType: Boolean = false,
         block: suspend CoroutineScope.(downstreamPort: Int, signals: RawUpstreamSignals) -> Unit,
     ): Unit = coroutineScope {
         val upstreamSocket = ServerSocket(0)
@@ -130,7 +131,7 @@ class ServerDisconnectTest {
         ) {
             configureProxyServer(
                 clientEngine = clientEngine,
-                rules = listOf(ProxyRule(downstreamPort, "http://127.0.0.1:$upstreamPort")),
+                rules = listOf(ProxyRule(downstreamPort, "http://127.0.0.1:$upstreamPort", forceSseContentType)),
                 timeoutMillis = 600_000L,
             )
         }.start()
@@ -252,11 +253,11 @@ class ServerDisconnectTest {
         }
     }
 
-    private fun writeChunkedResponseHeaders(output: OutputStream, contentType: String) {
+    private fun writeChunkedResponseHeaders(output: OutputStream, contentType: String?) {
         output.write(
             (
                     "HTTP/1.1 200 OK\r\n" +
-                            "Content-Type: $contentType\r\n" +
+                            (contentType?.let { "Content-Type: $it\r\n" } ?: "") +
                             "Transfer-Encoding: chunked\r\n" +
                             "Connection: close\r\n" +
                             "\r\n"
@@ -323,6 +324,7 @@ class ServerDisconnectTest {
         firstSseEvent: String,
         disconnectPoint: ConversionDisconnectPoint,
         downstreamCloseKind: DownstreamCloseKind,
+        forceSseContentType: Boolean = false,
     ) {
         withCliProxyToRawUpstream(
             upstreamHandler = { socket, signals ->
@@ -331,7 +333,7 @@ class ServerDisconnectTest {
                 readHttpRequest(input)
                 signals.requestRead.complete(Unit)
                 if (disconnectPoint != ConversionDisconnectPoint.AFTER_REQUEST) {
-                    writeChunkedResponseHeaders(output, "text/event-stream")
+                    writeChunkedResponseHeaders(output, if (forceSseContentType) null else "text/event-stream")
                     signals.responseHeadersWritten.complete(Unit)
                 }
                 if (disconnectPoint == ConversionDisconnectPoint.AFTER_FIRST_EVENT) {
@@ -340,6 +342,7 @@ class ServerDisconnectTest {
                 }
                 signals.connectionClosed.complete(readUntilClosed(input))
             },
+            forceSseContentType = forceSseContentType,
         ) { downstreamPort, signals ->
             Socket("127.0.0.1", downstreamPort).use { downstreamSocket ->
                 writeRawHttpRequest(downstreamSocket, "POST", path, requestBody)
@@ -488,6 +491,25 @@ class ServerDisconnectTest {
                     """.trimIndent() + "\n\n",
                     disconnectPoint = disconnectPoint,
                     downstreamCloseKind = downstreamCloseKind,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `forced SSE content type preserves upstream cancellation without response content type`() = runTest {
+        ConversionDisconnectPoint.entries.forEach { disconnectPoint ->
+            DownstreamCloseKind.entries.forEach { downstreamCloseKind ->
+                assertDownstreamDisconnectDuringConversionCancelsUpstream(
+                    path = "/v1/responses",
+                    requestBody = """{"model":"gpt-4.1","input":"hello"}""",
+                    firstSseEvent = """
+                        event: response.created
+                        data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}
+                    """.trimIndent() + "\n\n",
+                    disconnectPoint = disconnectPoint,
+                    downstreamCloseKind = downstreamCloseKind,
+                    forceSseContentType = true,
                 )
             }
         }

@@ -244,6 +244,81 @@ class ServerTest {
     }
 
     @Test
+    fun `SSE content type override applies independently to each configured port`() = runTest {
+        val upstreamPort = findFreePort()
+        val enabledPort = findFreePort()
+        val defaultPort = findFreePort()
+        val cases = listOf(
+            Triple("/v1/responses", responsesSseResponseText, "response"),
+            Triple("/v1/chat/completions", chatCompletionsSseResponseText, "chat.completion"),
+        )
+        val upstream = embeddedServer(ServerCIO, port = upstreamPort) {
+            routing {
+                route("/{...}") {
+                    handle {
+                        val path = call.request.path()
+                        call.receiveText()
+                        val body = cases.firstOrNull { it.first == path }?.second ?: responsesSseResponseText
+                        call.respond(object : OutgoingContent.ByteArrayContent() {
+                            override fun bytes() = body
+                        })
+                    }
+                }
+            }
+        }.start()
+        val rules = listOf(
+            ProxyRule(enabledPort, "http://127.0.0.1:$upstreamPort", forceSseContentType = true),
+            ProxyRule(defaultPort, "http://127.0.0.1:$upstreamPort"),
+        )
+        val engine = CIO.create()
+        val downstream = embeddedServer(
+            ServerCIO,
+            configure = { rules.forEach { connector { port = it.listenPort } } },
+        ) { configureProxyServer(engine, rules, 600_000L) }.start()
+        try {
+            HttpClient(CIO).use { client ->
+                for ((path, fixture, expectedObject) in cases) {
+                    val request = buildJsonObject {
+                        put("model", "test-model")
+                        put("input", "hello")
+                        putJsonArray("messages") {
+                            add(buildJsonObject { put("role", "user"); put("content", "hello") })
+                        }
+                    }.toString()
+                    val enabled = client.post("http://127.0.0.1:$enabledPort$path") {
+                        contentType(ContentType.Application.Json)
+                        setBody(request)
+                    }
+                    assertEquals(HttpStatusCode.OK, enabled.status)
+                    assertEquals(ContentType.Application.Json, enabled.contentType()?.withoutParameters())
+                    assertEquals(
+                        expectedObject,
+                        Json.parseToJsonElement(enabled.bodyAsText()).jsonObject["object"]?.jsonPrimitive?.content,
+                    )
+
+                    val default = client.post("http://127.0.0.1:$defaultPort$path") {
+                        contentType(ContentType.Application.Json)
+                        setBody(request)
+                    }
+                    assertNull(default.contentType())
+                    assertEquals(fixture.decodeToString(), default.bodyAsText())
+                }
+
+                val streaming = client.post("http://127.0.0.1:$enabledPort/v1/images/generations") {
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"stream":true}""")
+                }
+                assertNull(streaming.contentType())
+                assertEquals(responsesSseResponseText.decodeToString(), streaming.bodyAsText())
+            }
+        } finally {
+            downstream.stop()
+            upstream.stop()
+            engine.close()
+        }
+    }
+
+    @Test
     fun `configureProxyServer routes chat completions path to chat completions proxy`() = runTest {
         val upstreamPort = findFreePort()
         val downstreamPort = findFreePort()

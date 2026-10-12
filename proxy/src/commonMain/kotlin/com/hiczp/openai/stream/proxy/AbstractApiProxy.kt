@@ -40,11 +40,13 @@ import kotlinx.serialization.json.jsonPrimitive
  * @param engine the HTTP client engine used for upstream requests
  * @param upstreamBaseUrl the base URL of the upstream OpenAI-compatible server (e.g. `https://api.openai.com`)
  * @param timeoutMillis timeout in milliseconds for request, connect, and socket operations (default 10 minutes)
+ * @param forceSseContentType treat HTTP 200 responses to supported JSON `stream=true` requests as SSE
  */
 abstract class AbstractApiProxy(
     val engine: HttpClientEngine,
     val upstreamBaseUrl: String,
     val timeoutMillis: Long = 600_000L,
+    val forceSseContentType: Boolean = false,
 ) {
     protected abstract val logger: KLogger
 
@@ -55,7 +57,7 @@ abstract class AbstractApiProxy(
             this.connectTimeoutMillis = 10_000
             this.socketTimeoutMillis = timeoutMillis
         }
-    }
+    }.also { if (forceSseContentType) it.installForceSseContentType() }
 
     /**
      * Proxies a single downstream request to the upstream server.
@@ -119,7 +121,10 @@ abstract class AbstractApiProxy(
 
         if (bodyJson["stream"]?.jsonPrimitive?.booleanOrNull == true) {
             logger.debug { "Passthrough: ${requestMethod.value} $requestUri (already streaming)" }
-            passthrough(upstreamUrl, requestMethod, requestHeaders, bodyBytes, respond)
+            passthrough(
+                upstreamUrl, requestMethod, requestHeaders, bodyBytes, respond,
+                isStreamingRequest = true,
+            )
             return
         }
 
@@ -180,6 +185,7 @@ abstract class AbstractApiProxy(
                 this.headers.appendAll(forwardHeaders)
                 this.contentType(ContentType.Application.Json)
                 this.setBody(rewrittenBody.toString())
+                attributes.put(UpstreamStreamingRequest, Unit)
             }
             sessionHeaders = upstreamSession.call.response.headers
             upstreamSession.incoming.any { event ->
@@ -266,8 +272,8 @@ abstract class AbstractApiProxy(
     /**
      * Rewrites the downstream request body to enable SSE streaming on the upstream request.
      *
-     * Subclasses implement this to add protocol-specific fields (e.g. `stream=true` for the
-     * Responses API, `stream=true` + `stream_options` for Chat Completions).
+     * Subclasses must set `stream=true` and add any protocol-specific fields (e.g.
+     * `stream_options` for Chat Completions). The conversion flow assumes the result enables SSE.
      *
      * @param bodyJson the original downstream request body
      * @return the rewritten body to send upstream
@@ -304,6 +310,7 @@ abstract class AbstractApiProxy(
         headers: Headers,
         body: ByteReadChannel,
         respond: suspend (OutgoingContent) -> Unit,
+        isStreamingRequest: Boolean = false,
     ) {
         val forwardHeaders = stripHopByHopHeaders(headers)
         var upstreamResponseReceived = false
@@ -313,6 +320,7 @@ abstract class AbstractApiProxy(
                 this.method = method
                 this.headers.appendAll(forwardHeaders)
                 this.setBody(body)
+                if (isStreamingRequest) attributes.put(UpstreamStreamingRequest, Unit)
             }.execute { upstreamResponse ->
                 upstreamResponseReceived = true
                 val responseContent = upstreamResponse.toOutgoingContent()
@@ -332,7 +340,8 @@ abstract class AbstractApiProxy(
         headers: Headers,
         bodyBytes: ByteArray,
         respond: suspend (OutgoingContent) -> Unit,
-    ) = passthrough(upstreamUrl, method, headers, ByteReadChannel(bodyBytes), respond)
+        isStreamingRequest: Boolean = false,
+    ) = passthrough(upstreamUrl, method, headers, ByteReadChannel(bodyBytes), respond, isStreamingRequest)
 
     private suspend fun respondUpstreamError(respond: suspend (OutgoingContent) -> Unit) {
         respond(

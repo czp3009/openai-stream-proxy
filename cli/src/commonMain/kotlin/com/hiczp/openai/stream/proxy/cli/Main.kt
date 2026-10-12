@@ -199,16 +199,22 @@ internal fun Application.configureProxyServer(
                             ResponsesApiProxy::class -> ResponsesApiProxy(
                                 clientEngine,
                                 rule.upstreamUrl,
-                                timeoutMillis
+                                timeoutMillis,
+                                rule.forceSseContentType,
                             )
 
                             ChatCompletionsApiProxy::class -> ChatCompletionsApiProxy(
                                 clientEngine,
                                 rule.upstreamUrl,
                                 timeoutMillis,
+                                rule.forceSseContentType,
                             )
 
-                            else -> PassthroughApiProxy(clientEngine, rule.upstreamUrl, timeoutMillis)
+                            else -> PassthroughApiProxy(
+                                clientEngine,
+                                rule.upstreamUrl,
+                                timeoutMillis,
+                            )
                         }
                     }
                 }

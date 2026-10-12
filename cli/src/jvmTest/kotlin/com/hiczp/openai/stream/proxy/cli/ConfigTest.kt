@@ -5,10 +5,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import java.nio.file.Files
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.test.assertTrue
+import kotlin.test.*
 
 class ConfigTest {
     private val json = Json { ignoreUnknownKeys = true }
@@ -31,6 +28,18 @@ class ConfigTest {
         assertEquals(8081, config.rules[1].listenPort)
         assertEquals(upstreamUrlB, config.rules[1].upstreamUrl)
         assertEquals(600L, config.timeoutSeconds)
+        assertFalse(config.rules[0].forceSseContentType)
+        assertFalse(config.rules[1].forceSseContentType)
+    }
+
+    @Test
+    fun `SSE content type override is configured per rule`() {
+        val config = json.decodeFromString<ProxyConfig>(
+            """{"rules":[{"listenPort":8080,"upstreamUrl":"https://chatgpt.com","forceSseContentType":true},
+                {"listenPort":8081,"upstreamUrl":"https://api.openai.com","forceSseContentType":false}]}""",
+        )
+        assertTrue(config.rules[0].forceSseContentType)
+        assertFalse(config.rules[1].forceSseContentType)
     }
 
     @Test

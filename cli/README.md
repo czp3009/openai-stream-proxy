@@ -51,6 +51,30 @@ The CLI reads `config.json` from the current working directory by default:
 Each `rules` entry maps one local listen port to one upstream base URL. The request path and query string are appended
 to `upstreamUrl`, so `upstreamUrl` usually should not include `/v1`.
 
+Each rule also accepts `forceSseContentType`, a boolean that defaults to `false`. Set it to `true` for an upstream
+known to send SSE without the correct response Content-Type:
+
+```json
+{
+  "rules": [
+    {
+      "listenPort": 8080,
+      "upstreamUrl": "https://chatgpt.com",
+      "forceSseContentType": true
+    }
+  ]
+}
+```
+
+For supported Responses and Chat Completions requests, when the actual upstream JSON request has `stream` set to
+`true` (including the string `"true"`) and the response status is exactly `200`, the HTTP client forces the response
+`Content-Type` to `text/event-stream` before Ktor's SSE handling. This includes requests rewritten by the proxy and
+requests already
+using streaming mode. Other paths (including image endpoints) are passed through directly, without buffering or
+inspecting their request bodies for this option. Other response statuses keep their original headers. A 200
+response is assumed to be SSE under these conditions; if it contains ordinary JSON instead, conversion fails with
+an upstream error.
+
 With the config above:
 
 - `POST http://localhost:8080/v1/responses` is proxied to `POST https://api.openai.com/v1/responses`;

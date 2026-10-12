@@ -31,7 +31,8 @@ class ResponsesApiProxy(
     engine: HttpClientEngine,
     upstreamBaseUrl: String,
     timeoutMillis: Long = 600_000L,
-) : AbstractApiProxy(engine, upstreamBaseUrl, timeoutMillis) {
+    forceSseContentType: Boolean = false,
+) : AbstractApiProxy(engine, upstreamBaseUrl, timeoutMillis, forceSseContentType) {
     override val logger = KotlinLogging.logger("com.hiczp.openai.stream.proxy.ResponsesApiProxy")
 
     override fun needConvert(method: HttpMethod, path: String): Boolean =

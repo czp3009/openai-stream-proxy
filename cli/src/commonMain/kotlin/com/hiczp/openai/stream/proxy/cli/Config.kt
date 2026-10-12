@@ -11,6 +11,7 @@ import kotlinx.serialization.json.Json
 data class ProxyRule(
     val listenPort: Int,
     val upstreamUrl: String,
+    val forceSseContentType: Boolean = false,
 )
 
 @Serializable

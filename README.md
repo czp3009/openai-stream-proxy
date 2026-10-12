@@ -42,10 +42,11 @@ Create `config.json` in the working directory:
 }
 ```
 
-| Field            | Description                                         | Default |
-|------------------|-----------------------------------------------------|---------|
-| `timeoutSeconds` | Upstream request timeout in seconds                 | `600`   |
-| `rules`          | List of proxy rules (port to upstream URL mappings) | —       |
+| Field                         | Description                                                          | Default |
+|-------------------------------|----------------------------------------------------------------------|---------|
+| `timeoutSeconds`              | Upstream request timeout in seconds                                  | `600`   |
+| `rules`                       | List of proxy rules (port to upstream URL mappings)                  | —       |
+| `rules[].forceSseContentType` | Treat HTTP 200 responses to supported `stream: true` requests as SSE | `false` |
 
 Each rule maps a listen port to an upstream base URL. All paths under that port are proxied to the corresponding
 upstream. With the config above:
@@ -59,6 +60,30 @@ upstream. With the config above:
 The proxy listens on the configured ports and converts non-streaming requests whose path ends with `/responses` or
 `/chat/completions` into upstream SSE streams. Streaming requests (`stream: true`) and requests to any other path are
 forwarded unchanged.
+
+For an upstream that sends SSE without the correct response `Content-Type`, enable `forceSseContentType` on its rule:
+
+```json
+{
+   "rules": [
+      {
+         "listenPort": 8080,
+         "upstreamUrl": "https://chatgpt.com",
+         "forceSseContentType": true
+      }
+   ]
+}
+```
+
+For supported Responses and Chat Completions requests, the option sets the upstream response `Content-Type` to
+`text/event-stream` before Ktor's SSE handling when the actual upstream JSON request has `stream` set to `true`
+(including the string `"true"`) and the response status is exactly `200`. It covers both requests rewritten by the
+proxy and requests already using streaming mode. Other paths (including image endpoints) are passed through directly,
+without buffering or inspecting their request bodies for this option. Non-200 responses retain their status,
+content type, and body. The default is `false`, configured independently for each rule.
+Enabling it assumes that matching responses are SSE; a 200 JSON response without SSE events fails aggregation rather
+than being returned as a successful completion. Library users can pass `forceSseContentType = true` to the
+`ResponsesApiProxy` or `ChatCompletionsApiProxy` constructor.
 
 For example, a non-streaming Chat Completions request from the downstream client:
 
@@ -92,23 +117,23 @@ The request path is appended to `upstreamUrl`, so `upstreamUrl` typically should
 Then run the CLI with the config file in place. For a downloaded or built JVM executable:
 
 ```bash
-java -jar openai-stream-proxy-0.0.8-fat.jar
+java -jar openai-stream-proxy-0.0.9-fat.jar
 ```
 
 For a downloaded or built native executable on Linux:
 
 ```bash
-./openai-stream-proxy-0.0.8-linuxX64.kexe
+./openai-stream-proxy-0.0.9-linuxX64.kexe
 ```
 
 The proxy reads `config.json` from the working directory by default. To use a different path:
 
 ```bash
-java -jar openai-stream-proxy-0.0.8-fat.jar --config-file /path/to/config.json
+java -jar openai-stream-proxy-0.0.9-fat.jar --config-file /path/to/config.json
 # or
-java -jar openai-stream-proxy-0.0.8-fat.jar -c /path/to/config.json
+java -jar openai-stream-proxy-0.0.9-fat.jar -c /path/to/config.json
 # same with native executable
-./openai-stream-proxy-0.0.8-linuxX64.kexe --config-file /path/to/config.json
+./openai-stream-proxy-0.0.9-linuxX64.kexe --config-file /path/to/config.json
 # or with npx
 npx @czp3009/openai-stream-proxy --config-file /path/to/config.json
 ```
@@ -138,7 +163,7 @@ WebSocket passthrough is implemented by the CLI module, not by the `proxy` libra
 
 ```kotlin
 dependencies {
-   implementation("com.hiczp:openai-stream-proxy:0.0.8")
+   implementation("com.hiczp:openai-stream-proxy:0.0.9")
 }
 ```
 
@@ -236,8 +261,8 @@ upstream error responses for failed or invalid upstream streams, and `stripHopBy
 
 ### Resource Lifecycle
 
-The `HttpClientEngine` is **not** owned by the proxy — the caller is responsible for closing it when no longer needed (
-e.g., on application shutdown). Do not call `close()` on the internal `HttpClient` created by the proxy, as this would
+The `HttpClientEngine` is **not** owned by the proxy — the caller is responsible for closing it when no longer needed
+(e.g., on application shutdown). Do not call `close()` on the internal `HttpClient` created by the proxy, as this would
 shut down the shared engine.
 
 ```kotlin
