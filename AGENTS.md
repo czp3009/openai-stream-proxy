@@ -1,6 +1,6 @@
-# CLAUDE.md
+# AGENTS.md
 
-Guidance for Claude Code when working in this repository.
+Guidance for Codex when working in this repository.
 
 ## Build & Test
 
@@ -13,18 +13,32 @@ Guidance for Claude Code when working in this repository.
 ./gradlew allTests                           # all tests (all platforms, slow)
 ```
 
-JVM toolchain: 21. Kotlin `2.3.21`, Ktor `3.5.0`.
+Use JVM toolchain 21. See `gradle/libs.versions.toml` for Kotlin, Ktor, and other dependency versions.
 
 This is a Kotlin Multiplatform repo. Several modules target JVM plus native platforms, so full `build` and
 `allTests` are slow. Prefer the JVM-only commands above for ordinary compile/test validation unless the change is
 specifically native-related.
 
-If the root `build.gradle.kts` `version` changes, update the version numbers in README examples too.
+Maintain the version in `projectVersion` in `gradle.properties`. Update the README examples whenever it changes.
 
 Tests must be deterministic. For coroutine, socket, and server behavior, coordinate progress with primitives such as
 `CompletableDeferred`, `Channel`, `Mutex`/`Semaphore`, test schedulers, or explicit client/server handshake signals.
 Do not use sleeps, elapsed-time polling, probabilistic timing, or short timeout-based synchronization. `withTimeout`
 is acceptable as a fail-fast deadlock guard, not as the mechanism that makes behavior happen.
+
+## Releases
+
+`build.yml` tests pushes to `master` and pull requests. It also builds the requested release artifacts for the
+manual `release.yml` workflow. Choose `github`, `npm` or `all`. CI reads `printRootVersion`, uses the unprefixed
+version as the GitHub tag and uploads the fat JAR and three native executables. Maven publication is separate.
+
+Use the Kotlin/Native npm publishing plugin to build each host's tarball and test it offline with the launcher.
+Publish the Linux-built launcher once, after all three platform versions are publicly available.
+Configure the GitHub `npm` environment for `master`. On npm, authorize direct `npm publish` for
+`czp3009/openai-stream-proxy`, workflow `release.yml` and environment `npm` on `@czp3009/openai-stream-proxy`
+and its `-linux_x64`, `-macos_arm64` and `-mingw_x64` packages. Use OIDC only.
+Use a fresh release version or prerelease without build metadata. Prereleases use the `next` tag.
+Retry a partial npm release with the original artifacts. A different tarball requires a new version.
 
 ## Running Modules
 
@@ -57,7 +71,9 @@ Conversion implementations:
   `stream_options.include_usage=true`, accumulated by `ChatCompletionsAccumulator`.
 - `PassthroughApiProxy`: unconditional forwarding; it never enters conversion flow.
 
-Requests with `stream=true` must not be converted.
+Convert absent, null and false `stream` values. Pass through streaming requests and invalid flags.
+Background Responses requests bypass conversion and header overrides. During aggregation, an SSE error
+terminates the stream and supersedes all partial output.
 
 `ResponseAccumulator` and `ChatCompletionsAccumulator` implement `SseAccumulator` and are not thread-safe;
 call `accumulate()` from a single coroutine.

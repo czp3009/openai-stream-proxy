@@ -40,8 +40,8 @@ fun main() {
         logger.info { "Sending streaming request..." }
         client.chat().completions().createStreaming(params).use { streamResponse ->
             streamResponse.stream().forEach { chunk ->
-                chunk.choices().forEach { choice ->
-                    choice.delta().content().ifPresent { content ->
+                chunk.choices().orElse(emptyList()).forEach { choice ->
+                    choice.delta().flatMap { it.content() }.ifPresent { content ->
                         print(content)
                     }
                 }
@@ -52,9 +52,10 @@ fun main() {
         logger.info { "Sending non-streaming request..." }
         val completion = client.chat().completions().create(params)
 
-        logger.info { "Response ID: ${completion.id()}" }
+        logger.info { "Response ID: ${completion.id().orElse("unknown")}" }
 
-        val text = completion.choices().firstOrNull()?.message()?.content() ?: ""
+        val text = completion.choices().orElse(emptyList()).firstOrNull()
+            ?.message()?.flatMap { it.content() }?.orElse("") ?: ""
         println(text)
     }
 }

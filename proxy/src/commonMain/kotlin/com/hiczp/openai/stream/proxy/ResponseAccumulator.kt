@@ -13,6 +13,7 @@ private val logger = KotlinLogging.logger("com.hiczp.openai.stream.proxy.Respons
  * for a terminal response event (`response.completed`, `response.failed`, or `response.incomplete`).
  * If the upstream terminal `response.output` is empty, missing, or null, previously collected
  * `response.output_item.done` items are used as a fallback.
+ * A standalone error terminates aggregation with an error envelope and no partial output.
  * HTTP-level failures before the SSE stream starts are outside this class's responsibility.
  *
  * It is **not thread-safe** - callers must ensure
@@ -60,13 +61,14 @@ class ResponseAccumulator : SseAccumulator {
             return
         }
 
-        val data = event.data ?: run {
-            logger.trace { "Dropping event with no data: ${event.event}" }
+        val jsonData = event.jsonPayload() ?: return
+        if (jsonData["error"] is JsonObject) {
+            terminalType = TerminalType.FAILED
+            syntheticResponse = jsonData
             return
         }
-        val jsonData = Json.parseToJsonElement(data).jsonObject
 
-        when (event.event) {
+        when (event.event ?: (jsonData["type"] as? JsonPrimitive)?.contentOrNull) {
             "response.output_item.done" -> {
                 val outputIndex = jsonData.getValue("output_index").jsonPrimitive.int
                 val item = jsonData.getValue("item")

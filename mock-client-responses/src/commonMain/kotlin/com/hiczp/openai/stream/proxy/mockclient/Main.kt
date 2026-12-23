@@ -41,8 +41,8 @@ fun main() {
         logger.info { "Sending streaming request..." }
         client.responses().createStreaming(params).use { streamResponse ->
             streamResponse.stream().forEach { event ->
-                event.outputTextDelta().ifPresent { textEvent ->
-                    print(textEvent.delta())
+                event.outputTextDelta().flatMap { it.delta() }.ifPresent { delta ->
+                    print(delta)
                 }
             }
         }
@@ -51,14 +51,14 @@ fun main() {
         logger.info { "Sending non-streaming request..." }
         val response = client.responses().create(params)
 
-        logger.info { "Response ID: ${response.id()}" }
-        logger.info { "Status: ${response.status()}" }
+        logger.info { "Response ID: ${response.id().orElse("unknown")}" }
+        logger.info { "Status: ${response.status().orElse(null)}" }
 
-        val text = response.output()
+        val text = response.output().orElse(emptyList())
             .mapNotNull { it.message().orElse(null) }
-            .flatMap { it.content() }
+            .flatMap { it.content().orElse(emptyList()) }
             .mapNotNull { it.outputText().orElse(null) }
-            .joinToString("") { it.text() }
+            .joinToString("") { it.text().orElse("") }
 
         println(text)
     }

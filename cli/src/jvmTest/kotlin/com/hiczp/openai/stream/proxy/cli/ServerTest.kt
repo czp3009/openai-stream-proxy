@@ -260,6 +260,7 @@ class ServerTest {
                         call.receiveText()
                         val body = cases.firstOrNull { it.first == path }?.second ?: responsesSseResponseText
                         call.respond(object : OutgoingContent.ByteArrayContent() {
+                            override val contentType = ContentType.Text.Plain
                             override fun bytes() = body
                         })
                     }
@@ -300,7 +301,7 @@ class ServerTest {
                         contentType(ContentType.Application.Json)
                         setBody(request)
                     }
-                    assertNull(default.contentType())
+                    assertEquals(ContentType.Text.Plain, default.contentType())
                     assertEquals(fixture.decodeToString(), default.bodyAsText())
                 }
 
@@ -308,7 +309,7 @@ class ServerTest {
                     contentType(ContentType.Application.Json)
                     setBody("""{"stream":true}""")
                 }
-                assertNull(streaming.contentType())
+                assertEquals(ContentType.Text.Plain, streaming.contentType())
                 assertEquals(responsesSseResponseText.decodeToString(), streaming.bodyAsText())
             }
         } finally {

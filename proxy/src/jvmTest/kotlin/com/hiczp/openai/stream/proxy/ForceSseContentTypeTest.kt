@@ -134,16 +134,131 @@ class ForceSseContentTypeTest {
     }
 
     @Test
-    fun `disabled option preserves missing content type and original SSE body`() = runTest {
+    fun `null stream converts and missing content type permits SSE by default`() = runTest {
         for (case in cases) {
-            withProxy(case, force = false) { client, url, _ ->
+            withProxy(case, force = false) { client, url, captured ->
+                val response = client.post(url) {
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"model":"test-model","stream":null}""")
+                }
+                assertEquals(HttpStatusCode.OK, response.status)
+                assertEquals(ContentType.Application.Json, response.contentType()?.withoutParameters())
+                val result = Json.parseToJsonElement(response.bodyAsText()).jsonObject
+                assertEquals(case.responseObject, result.getValue("object").jsonPrimitive.content)
+                val sent = Json.parseToJsonElement(captured.await().body).jsonObject
+                assertEquals(JsonPrimitive(true), sent["stream"])
+                if (case.path.endsWith("/chat/completions")) {
+                    assertEquals(JsonPrimitive(true), sent.getValue("stream_options").jsonObject["include_usage"])
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `missing content type still allows an ordinary JSON response`() = runTest {
+        val json = " \n  " + """{"object":"response","output":[]}"""
+        withProxy(cases.first(), force = false, body = json.encodeToByteArray()) { client, url, _ ->
+            val response = client.post(url) {
+                contentType(ContentType.Application.Json)
+                setBody(request())
+            }
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals(ContentType.Application.Json, response.contentType()?.withoutParameters())
+            assertEquals("preserved", response.headers["X-Upstream-Test"])
+            assertEquals(json, response.bodyAsText())
+        }
+    }
+
+    @Test
+    fun `background Responses pass through without aggregation or header changes`() = runTest {
+        val queued = """{"id":"resp_1","status":"queued"}"""
+        for (stream in listOf(null, false, true)) {
+            val original = buildJsonObject {
+                put("model", "test-model")
+                put("background", true)
+                if (stream != null) put("stream", stream)
+            }.toString()
+            withProxy(
+                cases.first(), force = true, body = queued.encodeToByteArray(), responseType = ContentType.Application.Json,
+            ) { client, url, captured ->
+                val response = client.post(url) {
+                    contentType(ContentType.Application.Json)
+                    setBody(original)
+                }
+                assertEquals(HttpStatusCode.OK, response.status)
+                assertEquals(ContentType.Application.Json, response.contentType()?.withoutParameters())
+                assertEquals(queued, response.bodyAsText())
+                assertEquals(original, captured.await().body)
+            }
+        }
+    }
+
+    @Test
+    fun `an in-stream error takes precedence over partial output and later completion`() = runTest {
+        val chat = """
+            data: {"id":"test","choices":[{"index":0,"delta":{"content":"partial"}}]}
+
+            data: {"error":{"message":"slow down","code":"rate_limit_exceeded"}}
+
+            data: [DONE]
+
+
+        """.trimIndent()
+        val responses = """
+            event: response.output_item.done
+            data: {"output_index":0,"item":{"type":"message","text":"partial"}}
+
+            event: error
+            data: {"type":"error","message":"slow down","code":"rate_limit_exceeded"}
+
+            event: response.completed
+            data: {"response":{"id":"test","object":"response"}}
+
+
+        """.trimIndent()
+        for (case in cases) {
+            val body = if (case.path.endsWith("/responses")) responses else chat
+            withProxy(
+                case, force = false, body = body.encodeToByteArray(), responseType = ContentType.Text.EventStream,
+            ) { client, url, _ ->
                 val response = client.post(url) {
                     contentType(ContentType.Application.Json)
                     setBody(request())
                 }
-                assertEquals(HttpStatusCode.OK, response.status)
-                assertNull(response.contentType())
-                assertEquals(fixture(case.fixture).decodeToString(), response.bodyAsText())
+                assertEquals(HttpStatusCode.TooManyRequests, response.status)
+                assertEquals("preserved", response.headers["X-Upstream-Test"])
+                val result = Json.parseToJsonElement(response.bodyAsText()).jsonObject
+                assertEquals(setOf("error"), result.keys)
+                val error = result.getValue("error").jsonObject
+                assertEquals("slow down", error.getValue("message").jsonPrimitive.content)
+                assertEquals("rate_limit_exceeded", error.getValue("code").jsonPrimitive.content)
+                assertEquals("rate_limit_error", error.getValue("type").jsonPrimitive.content)
+            }
+        }
+    }
+
+    @Test
+    fun `uncoded errors in data terminate conversion but leave explicit streaming alone`() = runTest {
+        val body = """data: {"type":"error","message":"generation failed"}""" + "\n\n"
+        for (case in cases) {
+            withProxy(
+                case, force = false, body = body.encodeToByteArray(), responseType = ContentType.Text.EventStream,
+            ) { client, url, _ ->
+                val converted = client.post(url) {
+                    contentType(ContentType.Application.Json)
+                    setBody(request())
+                }
+                assertEquals(HttpStatusCode.BadGateway, converted.status)
+                val error = Json.parseToJsonElement(converted.bodyAsText()).jsonObject.getValue("error").jsonObject
+                assertEquals("generation failed", error.getValue("message").jsonPrimitive.content)
+                assertEquals("upstream_error", error.getValue("type").jsonPrimitive.content)
+
+                val streaming = client.post(url) {
+                    contentType(ContentType.Application.Json)
+                    setBody(request(stream = true))
+                }
+                assertEquals(HttpStatusCode.OK, streaming.status)
+                assertEquals(body, streaming.bodyAsText())
             }
         }
     }
@@ -164,6 +279,76 @@ class ForceSseContentTypeTest {
                     assertEquals(fixture(case.fixture).decodeToString(), response.bodyAsText())
                     assertEquals(original, captured.await().body)
                 }
+            }
+        }
+    }
+
+    @Test
+    fun `a stream flag at the end of a large chunked request prevents conversion`() = runTest {
+        val original = buildJsonObject {
+            put("model", "test-model")
+            put("input", "abc".repeat(50_000))
+            put("stream", true)
+        }.toString()
+        withProxy(cases.first(), force = false) { client, url, captured ->
+            val response = client.post(url) {
+                setBody(object : OutgoingContent.WriteChannelContent() {
+                    override val contentType = ContentType.Application.Json
+                    override suspend fun writeTo(channel: ByteWriteChannel) {
+                        for (chunk in original.chunked(8192)) {
+                            channel.writeStringUtf8(chunk)
+                            channel.flush()
+                        }
+                    }
+                })
+            }
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertNull(response.contentType())
+            assertEquals(fixture(cases.first().fixture).decodeToString(), response.bodyAsText())
+            assertEquals(original, captured.await().body)
+        }
+    }
+
+    @Test
+    fun `no content responses are forwarded without starting an SSE session`() = runTest {
+        for (force in listOf(false, true)) {
+            withProxy(
+                cases.first(), force, body = byteArrayOf(), status = HttpStatusCode.NoContent,
+            ) { client, url, _ ->
+                val response = client.post(url) {
+                    contentType(ContentType.Application.Json)
+                    setBody(request())
+                }
+                assertEquals(HttpStatusCode.NoContent, response.status)
+                assertNull(response.contentType())
+                assertEquals("preserved", response.headers["X-Upstream-Test"])
+                assertEquals("", response.bodyAsText())
+            }
+        }
+    }
+
+    @Test
+    fun `invalid stream values pass through unchanged without forcing SSE`() = runTest {
+        val error = """{"error":{"message":"invalid stream"}}"""
+        val invalidValues = listOf(
+            JsonPrimitive(1), JsonPrimitive("invalid"), JsonObject(emptyMap()), JsonArray(emptyList()),
+        )
+        for (value in invalidValues) {
+            val body = buildJsonObject {
+                put("model", "test-model")
+                put("stream", value)
+            }.toString()
+            withProxy(
+                cases.first(), force = true, body = error.encodeToByteArray(), responseType = ContentType.Application.Json,
+            ) { client, url, captured ->
+                val response = client.post(url) {
+                    contentType(ContentType.Application.Json)
+                    setBody(body)
+                }
+                assertEquals(HttpStatusCode.OK, response.status, body)
+                assertEquals(ContentType.Application.Json, response.contentType()?.withoutParameters())
+                assertEquals(error, response.bodyAsText())
+                assertEquals(body, captured.await().body)
             }
         }
     }

@@ -4,8 +4,8 @@ A transparent proxy for OpenAI-compatible HTTP and WebSocket traffic. For suppor
 non-streaming OpenAI API requests into upstream SSE streaming requests, aggregates the stream in memory, and sends a
 non-streaming response to the downstream client.
 
-Supports the **Responses API** (`/v1/responses`) and **Chat Completions API** (`/v1/chat/completions`). Requests already
-using `stream=true` are passed through unchanged.
+Supports the **Responses API** (`/v1/responses`) and **Chat Completions API** (`/v1/chat/completions`).
+The proxy passes streaming requests and background Responses requests through to the upstream.
 
 WebSocket requests are proxied to the corresponding upstream `ws://` or `wss://` URL. Data is forwarded in both
 directions as it arrives, with backpressure and without payload rewriting or whole-session buffering. For established
@@ -57,11 +57,23 @@ upstream. With the config above:
 - `WS ws://localhost:8080/v1/realtime?model=...` → `WSS wss://api.openai.com/v1/realtime?model=...`
 - `POST http://localhost:8081/v1/responses` → `POST https://some-other-provider.example.com/v1/responses`
 
-The proxy listens on the configured ports and converts non-streaming requests whose path ends with `/responses` or
-`/chat/completions` into upstream SSE streams. Streaming requests (`stream: true`) and requests to any other path are
-forwarded unchanged.
+For supported JSON POST requests with a `model` field, the proxy converts requests when `stream` is omitted,
+`null`, `false` or `"false"`. Requests with `true` or `"true"` keep their streaming bodies. Other values pass
+through unchanged for the upstream to validate.
 
-For an upstream that sends SSE without the correct response `Content-Type`, enable `forceSseContentType` on its rule:
+Responses requests with `background: true` bypass conversion and header overrides, even when streaming is
+requested. This lets you receive the initial response ID and poll for completion without waiting for generation.
+
+During conversion, an upstream SSE error ends aggregation immediately. The proxy returns an OpenAI error
+envelope with a corresponding HTTP error status, such as 429 for rate limits or 502 for an unrecognized error.
+It discards partial output. Clients that requested streaming receive the original events.
+
+By default, the proxy aggregates `text/event-stream` responses and relays ordinary JSON. If a converted request
+receives HTTP 200 without a `Content-Type`, the proxy recognizes JSON objects and arrays by their opening
+delimiter and treats other bodies as SSE.
+
+Enable `forceSseContentType` on a rule when the upstream labels SSE with an incorrect media type such as
+`application/json`.
 
 ```json
 {
@@ -75,15 +87,11 @@ For an upstream that sends SSE without the correct response `Content-Type`, enab
 }
 ```
 
-For supported Responses and Chat Completions requests, the option sets the upstream response `Content-Type` to
-`text/event-stream` before Ktor's SSE handling when the actual upstream JSON request has `stream` set to `true`
-(including the string `"true"`) and the response status is exactly `200`. It covers both requests rewritten by the
-proxy and requests already using streaming mode. Other paths (including image endpoints) are passed through directly,
-without buffering or inspecting their request bodies for this option. Non-200 responses retain their status,
-content type, and body. The default is `false`, configured independently for each rule.
-Enabling it assumes that matching responses are SSE; a 200 JSON response without SSE events fails aggregation rather
-than being returned as a successful completion. Library users can pass `forceSseContentType = true` to the
-`ResponsesApiProxy` or `ChatCompletionsApiProxy` constructor.
+The override applies to HTTP 200 responses for eligible requests sent upstream with streaming enabled.
+It forces SSE parsing for converted requests and sets `Content-Type: text/event-stream` for clients already
+using streaming. Enable it only for upstreams that reliably send SSE. Ordinary JSON then fails aggregation
+with HTTP 502. Other HTTP statuses, including 204, keep the upstream status, content type and body.
+Library users can pass `forceSseContentType = true` to `ResponsesApiProxy` or `ChatCompletionsApiProxy`.
 
 For example, a non-streaming Chat Completions request from the downstream client:
 
@@ -236,8 +244,8 @@ fun main() {
 
 Conversion proxy classes follow the same flow:
 
-1. **Validate** — Check HTTP method, path, content type, and request body (must be JSON with a `model` field and
-   `stream` absent or `false`).
+1. **Validate** — Check the method, path, JSON content type and `model` field. Skip background Responses
+   requests and convert only when `stream` is omitted, null or false (including `"false"`).
 2. **Rewrite** — Add `stream: true` (and `stream_options` for Chat Completions) to the request body.
 3. **Stream** — Send the rewritten request upstream as an SSE request.
 4. **Aggregate** — Collect SSE events into a single accumulated response in memory.
@@ -284,7 +292,9 @@ SSE event aggregation is handled by `SseAccumulator` implementations:
 | `ResponseAccumulator`        | `ResponsesApiProxy`       | `response.completed`, `response.failed`, or `response.incomplete` |
 | `ChatCompletionsAccumulator` | `ChatCompletionsApiProxy` | `data: [DONE]`                                                    |
 
-Accumulators are not thread-safe — `accumulate()` must be called from a single coroutine.
+Both accumulators also terminate on an `error` event, a payload with `type: "error"`, or an error envelope.
+The resulting `response` contains the error and excludes previously accumulated output. A later completion
+event cannot replace it. Call `accumulate()` from a single coroutine.
 
 ## Build Requirements
 

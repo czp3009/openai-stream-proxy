@@ -17,9 +17,10 @@ import kotlinx.coroutines.flow.any
 import kotlinx.io.IOException
 import kotlinx.io.readByteArray
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Shared base class for OpenAI API proxies using the template method pattern.
@@ -28,7 +29,7 @@ import kotlinx.serialization.json.jsonPrimitive
  * requests unchanged, and [stripHopByHopHeaders]. The public entry point [proxy] is a template
  * method that validates the request and delegates to [convert] (another template method) for
  * SSE-specific processing. Subclasses implement [needConvert], [rewriteBody], [createAccumulator],
- * and [buildResult] to define protocol-specific conversion logic.
+ * and optionally [buildResult] to define protocol-specific conversion logic.
  *
  * ## Resource lifecycle
  *
@@ -57,13 +58,13 @@ abstract class AbstractApiProxy(
             this.connectTimeoutMillis = 10_000
             this.socketTimeoutMillis = timeoutMillis
         }
-    }.also { if (forceSseContentType) it.installForceSseContentType() }
+    }.also { it.installSseContentTypeHandling(forceSseContentType) }
 
     /**
      * Proxies a single downstream request to the upstream server.
      *
      * This is a template method that checks whether the request should be converted using
-     * [needConvert], validates the request (JSON content type, `model` field, not already streaming),
+     * [needConvert], validates the request (JSON content type, `model` field, `stream` absent, null or false),
      * and delegates to [convert] for protocol-specific processing. Requests that do not match the
      * conversion criteria are forwarded unchanged via [passthrough]. Responses are sent through
      * [respond] inside this method so streaming passthrough responses can be consumed while the
@@ -106,30 +107,33 @@ abstract class AbstractApiProxy(
         }
 
         val bodyBytes = try {
-            requestBody.readRemaining().readByteArray()
+            requestBody.readBuffer().readByteArray()
         } catch (e: IOException) {
             logger.warn { "Failed to read request body from downstream: ${e.message}" }
             throw e
         }
         val bodyJson = runCatching { Json.parseToJsonElement(bodyBytes.decodeToString()) }.getOrNull()
 
-        if (bodyJson !is JsonObject || !bodyJson.contains("model")) {
-            logger.debug { "Passthrough: ${requestMethod.value} $requestUri (not a valid API request)" }
+        if (bodyJson !is JsonObject || !bodyJson.contains("model") || shouldPassThrough(bodyJson)) {
+            logger.debug { "Passthrough: ${requestMethod.value} $requestUri (ineligible request)" }
             passthrough(upstreamUrl, requestMethod, requestHeaders, bodyBytes, respond)
             return
         }
 
-        if (bodyJson["stream"]?.jsonPrimitive?.booleanOrNull == true) {
-            logger.debug { "Passthrough: ${requestMethod.value} $requestUri (already streaming)" }
-            passthrough(
-                upstreamUrl, requestMethod, requestHeaders, bodyBytes, respond,
-                isStreamingRequest = true,
-            )
+        val stream = bodyJson["stream"]
+        val isStreaming = (stream as? JsonPrimitive)?.booleanOrNull
+        if (stream == null || stream is JsonNull || isStreaming == false) {
+            logger.debug { "Proxy flow: ${requestMethod.value} $requestUri" }
+            convert(upstreamUrl, requestHeaders, bodyJson, respond)
             return
         }
 
-        logger.debug { "Proxy flow: ${requestMethod.value} $requestUri" }
-        convert(upstreamUrl, requestHeaders, bodyJson, respond)
+        // Let the upstream validate an explicit stream value we cannot interpret.
+        logger.debug { "Passthrough: ${requestMethod.value} $requestUri (streaming or invalid stream)" }
+        passthrough(
+            upstreamUrl, requestMethod, requestHeaders, bodyBytes, respond,
+            isStreamingRequest = isStreaming == true,
+        )
     }
 
     /**
@@ -143,6 +147,9 @@ abstract class AbstractApiProxy(
      * @param path the path component of the request URI (without query string, trailing slash trimmed)
      */
     protected abstract fun needConvert(method: HttpMethod, path: String): Boolean
+
+    /** Excludes requests that must retain both their original body and response headers. */
+    protected open fun shouldPassThrough(body: JsonObject): Boolean = false
 
     /**
      * Converts a non-streaming request to an upstream SSE stream, aggregates the result, and
@@ -173,7 +180,7 @@ abstract class AbstractApiProxy(
         val sessionHeaders: Headers
         var upstreamRequestJob: Job? = null
         var upstreamSession: ClientSSESession? = null
-        var upstreamClosed = false
+        var relayingJson = false
 
         try {
             upstreamSession = client.sseSession {
@@ -187,7 +194,14 @@ abstract class AbstractApiProxy(
                 this.setBody(rewrittenBody.toString())
                 attributes.put(UpstreamStreamingRequest, Unit)
             }
-            sessionHeaders = upstreamSession.call.response.headers
+            val response = upstreamSession.call.response
+            sessionHeaders = response.headers
+            val jsonBody = response.untypedJsonBody()
+            if (jsonBody != null) {
+                relayingJson = true
+                respond(response.toOutgoingContent(jsonBody))
+                return
+            }
             upstreamSession.incoming.any { event ->
                 accumulator.accumulate(event)
                 accumulator.isTerminated
@@ -196,52 +210,25 @@ abstract class AbstractApiProxy(
             // Ktor's SSE flow treats cancellation as normal flow completion. Restore the caller's
             // cancellation here so the upstream request is closed through the path below.
             currentCoroutineContext().ensureActive()
-        } catch (e: CancellationException) {
-            closeUpstreamSse(upstreamRequestJob, upstreamSession, e)
-            upstreamClosed = true
-            throw e
         } catch (e: SSEClientException) {
             val response = e.response
             val cause = e.cause
-            if (cause == null) {
-                //SSE stream isn't started
-                if (response != null) {
-                    //the server responds, but not SSE or status code not 200
-                    logger.warn { "Server returned non-SSE response with status ${response.status}" }
-                    respond(response.toOutgoingContent())
-                    return
-                } else {
-                    //impossible
-                    logger.warn { "Unexpected SSEClientException for $upstreamUrl: ${e.message}" }
+            when {
+                cause == null && response != null -> respond(response.toOutgoingContent())
+                cause == null || cause is SSEClientException || (response == null && cause is IOException) -> {
+                    logger.warn { "SSE stream failed for $upstreamUrl: ${cause?.message ?: e.message}" }
                     respondUpstreamError(respond)
-                    return
                 }
-            } else {
-                if (cause is SSEClientException || (response == null && cause is IOException)) {
-                    //network error before the SSE session starts, SSE parsing failure, or reconnection exhaustion
-                    logger.warn { "SSE stream failed for $upstreamUrl: ${cause.message ?: e.message}" }
-                    respondUpstreamError(respond)
-                    return
-                } else {
-                    //non-network error (e.g., bug in accumulator)
-                    //caller should convert the exception to errorResponse
-                    logger.warn { "Unexpected error for $upstreamUrl: ${cause.message ?: e.message}" }
-                    throw e
-                }
+                else -> throw e
             }
+            return
         } catch (e: IOException) {
-            //other network error
+            if (relayingJson) throw e
             logger.warn { "SSE request IOException for $upstreamUrl: ${e.message}" }
             respondUpstreamError(respond)
             return
         } finally {
-            if (!upstreamClosed) {
-                closeUpstreamSse(
-                    upstreamRequestJob,
-                    upstreamSession,
-                    CancellationException("Upstream SSE response is no longer needed"),
-                )
-            }
+            closeUpstreamSse(upstreamRequestJob, upstreamSession)
         }
 
         if (!accumulator.isTerminated) {
@@ -253,11 +240,8 @@ abstract class AbstractApiProxy(
         respond(buildResult(accumulator, sessionHeaders))
     }
 
-    private suspend fun closeUpstreamSse(
-        requestJob: Job?,
-        session: ClientSSESession?,
-        cause: CancellationException,
-    ) = withContext(NonCancellable) {
+    private suspend fun closeUpstreamSse(requestJob: Job?, session: ClientSSESession?) = withContext(NonCancellable) {
+        val cause = CancellationException("Upstream SSE response is no longer needed")
         session?.cancel(cause)
         session?.call?.cancel(cause)
         requestJob?.cancel(cause)
@@ -299,10 +283,26 @@ abstract class AbstractApiProxy(
      * @param sessionHeaders the headers received from the upstream SSE response
      * @return the downstream response content
      */
-    protected abstract fun buildResult(
+    protected open fun buildResult(
         accumulator: SseAccumulator,
         sessionHeaders: Headers,
-    ): OutgoingContent
+    ): OutgoingContent {
+        val response = accumulator.response
+        val error = (response["error"] as? JsonObject)?.let(OpenAiErrors::fromStream)
+        val payload = error?.bytes() ?: response.toString().encodeToByteArray()
+        return object : OutgoingContent.ByteArrayContent() {
+            override val status = error?.status ?: HttpStatusCode.OK
+            override val contentType = ContentType.Application.Json
+            override val contentLength = payload.size.toLong()
+            override val headers = Headers.build {
+                appendAll(stripHopByHopHeaders(sessionHeaders))
+                remove(HttpHeaders.ContentType)
+                remove(HttpHeaders.ContentEncoding)
+            }
+
+            override fun bytes() = payload
+        }
+    }
 
     protected suspend fun passthrough(
         upstreamUrl: String,
@@ -362,18 +362,18 @@ abstract class AbstractApiProxy(
         )
     }
 
-    private fun HttpResponse.toOutgoingContent(): OutgoingContent {
+    private fun HttpResponse.toOutgoingContent(jsonBody: ByteReadChannel? = null): OutgoingContent {
         val response = this
         val filteredHeaders = stripHopByHopHeaders(response.headers).filter { key, _ ->
             !key.equals(HttpHeaders.ContentType, ignoreCase = true)
         }
         return object : OutgoingContent.WriteChannelContent() {
             override val contentLength = response.contentLength()
-            override val contentType = response.contentType()
+            override val contentType = if (jsonBody != null) ContentType.Application.Json else response.contentType()
             override val status = response.status
             override val headers = Headers.build { appendAll(filteredHeaders) }
             override suspend fun writeTo(channel: ByteWriteChannel) {
-                response.bodyAsChannel().copyTo(channel)
+                (jsonBody ?: response.bodyAsChannel()).copyTo(channel)
             }
         }
     }

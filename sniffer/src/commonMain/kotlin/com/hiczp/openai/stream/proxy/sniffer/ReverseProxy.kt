@@ -45,7 +45,7 @@ class ReverseProxy(
         val request = call.request
         val targetUrl = upstreamBaseUrl.trimEnd('/') + request.uri
 
-        val requestBody = call.receiveChannel().readRemaining().readByteArray()
+        val requestBody = call.receiveChannel().readBuffer().readByteArray()
         TrafficLogger.logRequest(request.httpMethod, request.httpVersion, request.uri, request.headers, requestBody)
 
         val forwardHeaders = stripHopByHopHeaders(request.headers)
@@ -58,7 +58,7 @@ class ReverseProxy(
             setBody(requestBody)
         }
 
-        val responseBody = upstreamResponse.bodyAsChannel().readRemaining().readByteArray()
+        val responseBody = upstreamResponse.bodyAsChannel().readBuffer().readByteArray()
         TrafficLogger.logResponse(
             request.uri,
             upstreamResponse.version,

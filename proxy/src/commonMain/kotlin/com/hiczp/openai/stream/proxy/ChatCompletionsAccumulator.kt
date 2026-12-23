@@ -19,9 +19,9 @@ private val logger = KotlinLogging.logger("com.hiczp.openai.stream.proxy.ChatCom
  * response. The streaming `object` value is replaced with `chat.completion` during assembly.
  *
  * This class only consumes events after a successful SSE response has started; HTTP-level failures
- * before the SSE stream starts are outside this class's responsibility. The terminal marker is
- * `data: [DONE]`; callers must check [isTerminated] after collecting the upstream stream and treat
- * a closed stream without `[DONE]` as an incomplete upstream response.
+ * before the SSE stream starts are outside this class's responsibility. A normal stream ends with
+ * `data: [DONE]`. An error event terminates the stream immediately with an error envelope, discarding
+ * any partial completion. Callers must check [isTerminated] when the stream closes.
  *
  * Callers should add `stream_options.include_usage=true` to upstream requests when they need
  * `usage` in the assembled response; otherwise the upstream stream does not include final usage.
@@ -57,13 +57,16 @@ class ChatCompletionsAccumulator : SseAccumulator {
             return
         }
 
-        val data = event.data ?: return
-        if (data.trim() == "[DONE]") {
+        if (event.event != "error" && event.data?.trim() == "[DONE]") {
             assembleResponse()
             return
         }
 
-        val chunk = Json.parseToJsonElement(data).jsonObject
+        val chunk = event.jsonPayload() ?: return
+        if (chunk["error"] is JsonObject) {
+            assembledResponse = chunk
+            return
+        }
         if (
             chunk["choices"] !is JsonArray &&
             chunk["object"]?.jsonPrimitive?.contentOrNull != "chat.completion.chunk"

@@ -3,8 +3,6 @@ package com.hiczp.openai.stream.proxy
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.client.engine.*
 import io.ktor.http.*
-import io.ktor.http.content.*
-import io.ktor.util.*
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -14,7 +12,7 @@ import kotlinx.serialization.json.JsonPrimitive
  * response that behaves like the non-streaming Chat Completions API.
  *
  * The upstream SSE is consumed by [ChatCompletionsAccumulator], which merges streamed chunk deltas
- * into a single `chat.completion` JSON object. The terminal marker is `data: [DONE]`.
+ * into a single `chat.completion` JSON object. An error event ends aggregation immediately.
  *
  * Upstream responses that fail before the SSE stream starts are relayed as-is. Network failures,
  * SSE client failures, and SSE streams without a terminal `[DONE]` event are handled by
@@ -47,27 +45,4 @@ class ChatCompletionsApiProxy(
         })
 
     override fun createAccumulator(): SseAccumulator = ChatCompletionsAccumulator()
-
-    @Suppress("DuplicatedCode")
-    override fun buildResult(accumulator: SseAccumulator, sessionHeaders: Headers): OutgoingContent {
-        val chatAccumulator = accumulator as ChatCompletionsAccumulator
-        val response = chatAccumulator.response
-        val responseBytes = response.toString().encodeToByteArray()
-
-        val responseHeaders = Headers.build {
-            appendAll(stripHopByHopHeaders(sessionHeaders).filter { key, _ ->
-                !key.equals(HttpHeaders.ContentType, ignoreCase = true) &&
-                        !key.equals(HttpHeaders.ContentEncoding, ignoreCase = true)
-            })
-        }
-
-        logger.debug { "Convert completed: status=${HttpStatusCode.OK.value} terminal=DONE bytes=${responseBytes.size}" }
-        return object : OutgoingContent.ByteArrayContent() {
-            override val contentLength = responseBytes.size.toLong()
-            override val contentType = ContentType.Application.Json
-            override val status = HttpStatusCode.OK
-            override val headers = responseHeaders
-            override fun bytes() = responseBytes
-        }
-    }
 }

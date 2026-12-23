@@ -1,283 +1,137 @@
 name: Release
+run-name: Release ${{ github.ref_name }} to ${{ inputs.destination }}
 
 on:
-  push:
-    branches:
-      - master
   workflow_dispatch:
+    inputs:
+      destination:
+        description: Publication destination
+        type: choice
+        required: true
+        default: github
+        options: [github, npm, all]
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
-  check:
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      should_release: ${{ steps.release-check.outputs.should_release }}
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      destination: ${{ inputs.destination }}
+
+  npm:
+    if: inputs.destination == 'npm' || inputs.destination == 'all'
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Read project version
-        id: version
-        run: |
-          version="$(sed -nE 's/^projectVersion[[:space:]]*=[[:space:]]*([^[:space:]]+).*$/\1/p' gradle.properties | head -n1)"
-
-          if [[ -z "$version" || "$version" == "unspecified" ]]; then
-            echo "Invalid project version: $version" >&2
-            exit 1
-          fi
-
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Project version: $version" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Check release version
-        id: release-check
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          pattern: npm-*
+          path: packages
+          merge-multiple: true
+      - name: Publish verified platforms before the launcher
+        shell: bash
+        working-directory: packages
         env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: .github/scripts/check-release-version.sh
-
-  build-jvm:
-    needs: check
-    if: needs.check.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: graalvm
-          java-version: "21"
-
-      - name: Cache Gradle/JVM
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-jvm-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'gradle.properties', 'gradle/libs.versions.toml') }}
-          restore-keys: ${{ runner.os }}-gradle-jvm-
-
-      - name: Run JVM tests
-        run: ./gradlew :proxy:jvmTest :cli:jvmTest
-
-      - name: Build JVM fat JAR
-        run: ./gradlew :cli:shadowJar
-
-      - name: Collect JVM release asset
-        env:
-          VERSION: ${{ needs.check.outputs.version }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TAG: ${{ contains(needs.build.outputs.version, '-') && 'next' || 'latest' }}
         run: |
-          mkdir -p release-assets
+          set -euo pipefail
+          dpkg --compare-versions "$(npm --version)" ge 11.5.1
+          registry=https://registry.npmjs.org
+          main=./main.tgz
+          platforms=(./linux_x64.tgz ./macos_arm64.tgz ./mingw_x64.tgz)
+          manifest() { tar -xOf "$1" package/package.json; }
 
-          jar="cli/build/libs/openai-stream-proxy-${VERSION}-fat.jar"
+          # Validate the entire handoff before the first registry write.
+          launcher=$(manifest "$main")
+          dependencies=$(jq -ce --arg name "@$GITHUB_REPOSITORY" --arg v "$VERSION" '
+            select(.name == $name and .version == $v) | .optionalDependencies' <<< "$launcher")
+          jq -e --argjson count "${#platforms[@]}" 'length == $count' <<< "$dependencies"
+          for file in "${platforms[@]}"; do
+            name="@$GITHUB_REPOSITORY-$(basename "$file" .tgz)"
+            manifest "$file" | jq -e --arg name "$name" --arg v "$VERSION" --argjson deps "$dependencies" '
+              .name == $name and .version == $v and $deps[$name] == $v'
+          done
 
-          test -f "$jar"
-          cp "$jar" release-assets/
-
-          find release-assets -maxdepth 1 -type f -print | sort
-
-      - name: Upload JVM release asset
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-jvm
-          path: release-assets/*
-          if-no-files-found: error
-
-  build-linux-x64:
-    needs: check
-    if: needs.check.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: graalvm
-          java-version: "21"
-
-      - name: Cache Gradle/JVM and Kotlin/Native
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-            ~/.konan
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'gradle.properties', 'gradle/libs.versions.toml') }}
-          restore-keys: ${{ runner.os }}-gradle-
-
-      - name: Build linuxX64 native executable
-        run: ./gradlew :cli:linkReleaseExecutableLinuxX64
-
-      - name: Collect linuxX64 release asset
-        env:
-          VERSION: ${{ needs.check.outputs.version }}
-        run: |
-          mkdir -p release-assets
-
-          linux="cli/build/bin/linuxX64/releaseExecutable/openai-stream-proxy-${VERSION}-linuxX64.kexe"
-
-          test -f "$linux"
-          chmod +x "$linux"
-          cp "$linux" release-assets/
-
-          find release-assets -maxdepth 1 -type f -print | sort
-
-      - name: Upload linuxX64 release asset
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-linux-x64
-          path: release-assets/*
-          if-no-files-found: error
-
-  build-windows-x64:
-    needs: check
-    if: needs.check.outputs.should_release == 'true'
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: graalvm
-          java-version: "21"
-
-      - name: Cache Gradle/JVM and Kotlin/Native
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-            ~/.konan
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'gradle.properties', 'gradle/libs.versions.toml') }}
-          restore-keys: ${{ runner.os }}-gradle-
-
-      - name: Build mingwX64 native executable
-        run: .\gradlew.bat :cli:linkReleaseExecutableMingwX64
-
-      - name: Collect mingwX64 release asset
-        env:
-          VERSION: ${{ needs.check.outputs.version }}
-        run: |
-          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-
-          $windows = "cli/build/bin/mingwX64/releaseExecutable/openai-stream-proxy-$($env:VERSION)-mingwX64.exe"
-
-          if (-not (Test-Path -LiteralPath $windows -PathType Leaf)) {
-            throw "Missing release asset: $windows"
+          # A retry may reuse an immutable version only if its tarball is identical.
+          publish() {
+            local name url status integrity
+            name=$(manifest "$1" | jq -er '.name')
+            url="$registry/$name/$VERSION"
+            status=$(curl -sS --retry 3 --max-time 20 -o existing.json -w '%{http_code}' "$url")
+            case "$status" in
+              404) npm publish "$1" --registry "$registry" --access public --tag "$TAG" ;;
+              200)
+                integrity="sha512-$(openssl dgst -sha512 -binary "$1" | openssl base64 -A)"
+                jq -e --arg expected "$integrity" '.dist.integrity == $expected' existing.json ||
+                  { echo "::error::$name@$VERSION already exists with different contents"; exit 1; }
+                echo "Already published $name@$VERSION"
+                ;;
+              *) echo "::error::Registry returned HTTP $status for $url"; exit 1 ;;
+            esac
           }
 
-          Copy-Item -LiteralPath $windows -Destination release-assets/
+          # A successful publish can precede public availability by several minutes.
+          for file in "${platforms[@]}"; do
+            publish "$file"
+          done
+          while read -r name; do
+            curl -fsS --retry 40 --retry-all-errors --retry-delay 15 --retry-max-time 600 --max-time 20 \
+              "$registry/$name/$VERSION" -o /dev/null
+          done < <(jq -r 'keys[]' <<< "$dependencies")
+          publish "$main"
 
-          Get-ChildItem -File release-assets | Sort-Object Name | ForEach-Object { $_.FullName }
-
-      - name: Upload mingwX64 release asset
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-windows-x64
-          path: release-assets/*
-          if-no-files-found: error
-
-  build-macos-arm64:
-    needs: check
-    if: needs.check.outputs.should_release == 'true'
-    runs-on: macos-latest
+  github:
+    if: inputs.destination == 'github' || inputs.destination == 'all'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v5
+      - uses: actions/download-artifact@v8.0.1
         with:
-          distribution: graalvm
-          java-version: "21"
-
-      - name: Cache Gradle/JVM and Kotlin/Native
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-            ~/.konan
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'gradle.properties', 'gradle/libs.versions.toml') }}
-          restore-keys: ${{ runner.os }}-gradle-
-
-      - name: Build macosArm64 native executable
-        run: ./gradlew :cli:linkReleaseExecutableMacosArm64
-
-      - name: Collect macosArm64 release asset
-        env:
-          VERSION: ${{ needs.check.outputs.version }}
-        run: |
-          mkdir -p release-assets
-
-          macos="cli/build/bin/macosArm64/releaseExecutable/openai-stream-proxy-${VERSION}-macosArm64.kexe"
-
-          test -f "$macos"
-          chmod +x "$macos"
-          cp "$macos" release-assets/
-
-          find release-assets -maxdepth 1 -type f -print | sort
-
-      - name: Upload macosArm64 release asset
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-macos-arm64
-          path: release-assets/*
-          if-no-files-found: error
-
-  release:
-    needs:
-      - check
-      - build-jvm
-      - build-linux-x64
-      - build-windows-x64
-      - build-macos-arm64
-    if: needs.check.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Download release assets
-        uses: actions/download-artifact@v8
-        with:
-          pattern: release-*
-          path: release-assets
+          pattern: native-*
+          path: assets
           merge-multiple: true
-
-      - name: Verify release assets
-        env:
-          VERSION: ${{ needs.check.outputs.version }}
-        run: |
-          jar="release-assets/openai-stream-proxy-${VERSION}-fat.jar"
-          linux="release-assets/openai-stream-proxy-${VERSION}-linuxX64.kexe"
-          windows="release-assets/openai-stream-proxy-${VERSION}-mingwX64.exe"
-          macos="release-assets/openai-stream-proxy-${VERSION}-macosArm64.kexe"
-
-          test -f "$jar"
-          test -f "$linux"
-          test -f "$windows"
-          test -f "$macos"
-
-          chmod +x "$linux" "$macos"
-
-          find release-assets -maxdepth 1 -type f -print | sort
-
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          name: jvm
+          path: assets
       - name: Create GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.check.outputs.version }}
-        run: .github/scripts/create-release.sh
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ contains(needs.build.outputs.version, '-') }}
+        run: |
+          base="assets/openai-stream-proxy-$VERSION"
+          for suffix in fat.jar linuxX64.kexe macosArm64.kexe mingwX64.exe; do
+            test -s "$base-$suffix"
+          done
+          tag="$VERSION"
+          args=()
+          if [[ $PRERELEASE == true ]]; then args+=(--prerelease --latest=false); fi
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag")
+          if jq -e --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)' <<< "$refs" >/dev/null; then
+            if [[ $(gh api "repos/$GH_REPO/commits/$tag" --jq .sha) != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag $tag points to another commit"
+              exit 1
+            fi
+            args+=(--verify-tag)
+          fi
+          gh release create "$tag" assets/* --target "$GITHUB_SHA" --title "$tag" --generate-notes "${args[@]}"

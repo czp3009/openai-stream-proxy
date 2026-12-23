@@ -76,6 +76,9 @@ tasks.shadowJar {
     this.archiveAppendix = ""
     this.archiveVersion = rootProject.version as String
     this.archiveClassifier = "fat"
+    filesMatching("META-INF/*.kotlin_module") {
+        duplicatesStrategy = DuplicatesStrategy.INCLUDE
+    }
     this.manifest {
         this.attributes["Main-Class"] = jvmMainClass
     }
@@ -83,23 +86,36 @@ tasks.shadowJar {
 
 kotlinNativeNpmPublishing {
     packageName.set("@czp3009/openai-stream-proxy")
-    description.set("Convert OpenAI Responses/ChatCompletions API request from non-stream mode to stream mode")
-    license.set("MIT")
-    repository.set("https://github.com/czp3009/openai-stream-proxy")
-    homepage.set("https://github.com/czp3009/openai-stream-proxy")
-    keywords.addAll("openai", "openai-responses", "proxy", "kotlin-native", "npm", "npx")
-    access.set("public")
-    otp.set(providers.gradleProperty("npmOtp"))
 
-    stage {
+    metadata {
+        license.set("MIT")
+        repository("https://github.com/czp3009/openai-stream-proxy", directory = "cli")
+        homepage.set("https://github.com/czp3009/openai-stream-proxy")
+
         main {
-            readme()
-            license(rootProject.layout.projectDirectory.file("LICENSE.txt"))
+            description.set("Convert non-streaming OpenAI Responses and Chat Completions requests to streaming requests.")
+            keywords.addAll("openai", "openai-responses", "proxy", "kotlin-native", "npm", "npx")
         }
 
         platforms {
-            readme(layout.projectDirectory.file("README.platform-package.md"))
-            license(rootProject.layout.projectDirectory.file("LICENSE.txt"))
+            description.set("Native runtime for @czp3009/openai-stream-proxy.")
         }
+    }
+
+    stage {
+        license(rootProject.layout.projectDirectory.file("LICENSE.txt"))
+
+        main {
+            readme()
+        }
+
+        platforms {
+            readme("README.platform-package.md")
+        }
+    }
+
+    publish {
+        access.set("public")
+        otp.set(providers.gradleProperty("npmOtp"))
     }
 }

@@ -18,7 +18,16 @@ HTTP requests are routed by path:
 - paths ending with `/chat/completions` use the Chat Completions API conversion flow;
 - all other HTTP paths are forwarded without conversion.
 
-Requests that already contain `stream: true` are not converted. They are forwarded upstream unchanged.
+For supported JSON POST requests with a `model` field, the proxy converts requests when `stream` is omitted,
+`null`, `false` or `"false"`. Requests with `true` or `"true"` keep their streaming bodies. Other values pass
+through unchanged for the upstream to validate.
+
+Responses requests with `background: true` bypass conversion and header overrides, even when streaming is
+requested. This lets you receive the initial response ID and poll for completion without waiting for generation.
+
+During conversion, an upstream SSE error ends aggregation immediately. The proxy returns an OpenAI error
+envelope with a corresponding HTTP error status, such as 429 for rate limits or 502 for an unrecognized error.
+It discards partial output. Clients that requested streaming receive the original events.
 
 WebSocket requests are proxied to the matching upstream `ws://` or `wss://` URL. Frames are forwarded directly in both
 directions without payload rewriting or whole-session buffering.
@@ -51,8 +60,12 @@ The CLI reads `config.json` from the current working directory by default:
 Each `rules` entry maps one local listen port to one upstream base URL. The request path and query string are appended
 to `upstreamUrl`, so `upstreamUrl` usually should not include `/v1`.
 
-Each rule also accepts `forceSseContentType`, a boolean that defaults to `false`. Set it to `true` for an upstream
-known to send SSE without the correct response Content-Type:
+By default, the proxy aggregates `text/event-stream` responses and relays ordinary JSON. If a converted request
+receives HTTP 200 without a `Content-Type`, the proxy recognizes JSON objects and arrays by their opening
+delimiter and treats other bodies as SSE.
+
+Enable `forceSseContentType` on a rule when the upstream labels SSE with an incorrect media type such as
+`application/json`.
 
 ```json
 {
@@ -66,14 +79,10 @@ known to send SSE without the correct response Content-Type:
 }
 ```
 
-For supported Responses and Chat Completions requests, when the actual upstream JSON request has `stream` set to
-`true` (including the string `"true"`) and the response status is exactly `200`, the HTTP client forces the response
-`Content-Type` to `text/event-stream` before Ktor's SSE handling. This includes requests rewritten by the proxy and
-requests already
-using streaming mode. Other paths (including image endpoints) are passed through directly, without buffering or
-inspecting their request bodies for this option. Other response statuses keep their original headers. A 200
-response is assumed to be SSE under these conditions; if it contains ordinary JSON instead, conversion fails with
-an upstream error.
+The override applies to HTTP 200 responses for eligible requests sent upstream with streaming enabled.
+It forces SSE parsing for converted requests and sets `Content-Type: text/event-stream` for clients already
+using streaming. Enable it only for upstreams that reliably send SSE. Ordinary JSON then fails aggregation
+with HTTP 502. Other HTTP statuses, including 204, keep the upstream status, content type and body.
 
 With the config above:
 
